@@ -59,6 +59,7 @@ function fixture() {
         require(name) {
             if (name === 'node-coap-client') return { CoapClient: coap };
             if (name === './coapPacketGuard') return projectRequire('./drivers/coapPacketGuard');
+            if (name === './coapClientQueue') return { configureCoapClientQueue() {} };
             return projectRequire(name);
         },
     });
@@ -81,7 +82,7 @@ function fixture() {
         const settings = { ipkey, add_delay: false };
         device.getSettings = () => settings;
         device.error = (...args) => calls.errors.push(args);
-        device.log = () => {};
+        device.log = (...args) => logs.push(args.join(' '));
         device.setAvailable = async () => { device.unavailable = null; };
         device.setUnavailable = async message => { device.unavailable = message; };
         device.handleDeviceStatus = () => {};
@@ -96,11 +97,16 @@ function fixture() {
     return { protocol, device, coap, calls, timers, flush, advance, notify, createDevice, logs, handleStatus };
 }
 
-function statusPayload(value = 1) {
+function statusPayload(value = 1, status = { state: { reported: { pwr: '1' } } }, zeroPadded = false) {
     const counter = value.toString(16).toUpperCase().padStart(8, '0');
     const keyAndIv = crypto.createHash('md5').update('JiangPan' + counter).digest('hex').toUpperCase();
     const cipher = crypto.createCipheriv('aes-128-cbc', Buffer.from(keyAndIv.slice(0, 16)), Buffer.from(keyAndIv.slice(16)));
-    const encrypted = Buffer.concat([cipher.update(JSON.stringify({ state: { reported: { pwr: '1' } } })), cipher.final()]);
+    let plaintext = Buffer.from(JSON.stringify(status));
+    if (zeroPadded) {
+        cipher.setAutoPadding(false);
+        plaintext = Buffer.concat([plaintext, Buffer.alloc(16 - plaintext.length % 16)]);
+    }
+    const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
     const message = counter + encrypted.toString('hex').toUpperCase();
     return Buffer.from(message + crypto.createHash('sha256').update(message).digest('hex').toUpperCase());
 }
@@ -173,17 +179,78 @@ test('successful observation resets backoff and its completion timer fires only 
     assert.equal(f.timers.size, 0);
 });
 
-test('observe rejection and invalid notifications reject with timer cleanup', async () => {
+test('observe setup rejection cleans up its timer', async () => {
     const f = fixture();
     f.coap.observe = async () => { throw new Error('observe failed'); };
     await assert.rejects(f.protocol.getCurrentStatusDataCoap(f.device.getSettings(), f.device), /observe failed/);
     assert.equal(f.timers.size, 0);
-    const g = fixture();
-    const pending = g.protocol.getCurrentStatusDataCoap(g.device.getSettings(), g.device);
-    await g.flush();
-    g.notify({ payload: Buffer.from('bad hash') });
-    await assert.rejects(pending, /Invalid message hash/);
-    assert.equal(g.timers.size, 0);
+});
+
+test('malformed encrypted notifications leave the last status and observer intact', async () => {
+    const f = fixture();
+    const received = [];
+    f.device.handleDeviceStatus = status => received.push(status.pwr);
+    const pending = f.protocol.getCurrentStatusDataCoap(f.device.getSettings(), f.device);
+    await f.flush();
+
+    f.notify({ payload: statusPayload() });
+    const next = statusPayload(2);
+    const badChecksum = Buffer.from(next);
+    badChecksum[badChecksum.length - 1] = badChecksum[badChecksum.length - 1] === 48 ? 49 : 48;
+    const badHex = Buffer.from(next);
+    badHex[10] = 'Z'.charCodeAt(0);
+
+    for (const payload of [next.subarray(0, -2), badHex, badChecksum, statusPayload(2, { state: {} })]) {
+        f.notify({ payload });
+    }
+    assert.deepEqual(received, ['1']);
+    assert.equal(f.device.coapStatusCounter, 1);
+    assert.equal(f.calls.observe, 1);
+    assert.equal(f.calls.stop, 0);
+    assert.equal(f.logs.filter(line => line.includes('Ignoring invalid encrypted CoAP status')).length, 1);
+
+    f.notify({ payload: statusPayload(3, { state: { reported: { pwr: '0' } } }, true) });
+    assert.deepEqual(received, ['1', '0']);
+    assert.equal(f.device.coapStatusCounter, 3);
+    f.device.getTimeoutId().interrupt();
+    await pending;
+    assert.equal(f.timers.size, 0);
+});
+
+test('invalid sync counters cannot start status observation or send a control command', async () => {
+    const f = fixture();
+    f.coap.request = async () => ({ payload: Buffer.from('0000001\n') });
+    await assert.rejects(f.protocol.getCurrentStatusDataCoap(f.device.getSettings(), f.device), /Invalid CoAP counter format/);
+    assert.equal(f.calls.observe, 0);
+    f.coap.request = async url => {
+        assert.ok(url.endsWith('/sync'));
+        return { payload: Buffer.from('FFFFFFFF') };
+    };
+    await assert.rejects(f.device.setStateCoap('pwr', '0', f.device.getSettings()), /CoAP counter out of range/);
+    assert.equal(f.timers.size, 0);
+});
+
+test('native CoAP encryption keeps the previous control bytes at counter rollover', async () => {
+    const f = fixture();
+    const counter = '00000001';
+    const aesjs = projectRequire('aes-js');
+    const pkcs7 = projectRequire('pkcs7');
+    const material = crypto.createHash('md5').update('JiangPan' + counter).digest('hex').toUpperCase();
+    const priorCipher = new aesjs.ModeOfOperation.cbc(Buffer.from(material.slice(0, 16)), Buffer.from(material.slice(16)));
+    const plaintext = '{"state":{"desired":{"CommandType":"app","DeviceId":"","EnduserId":"1","cl":true}}}';
+    const body = counter + Buffer.from(priorCipher.encrypt(pkcs7.pad(aesjs.utils.utf8.toBytes(plaintext)))).toString('hex').toUpperCase();
+    const expected = body + crypto.createHash('sha256').update(body).digest('hex').toUpperCase();
+    let sent;
+    f.coap.request = async (url, method, payload) => {
+        if (url.endsWith('/sync')) return { payload: Buffer.from('77359400') };
+        sent = payload.toString();
+        return { payload: Buffer.from('ok') };
+    };
+    const command = f.device.setStateCoap('cl', true, f.device.getSettings());
+    await f.flush();
+    await f.advance(2000);
+    await command;
+    assert.equal(sent, expected);
 });
 
 test('failed command sync propagates and never sends control', async () => {
@@ -247,7 +314,6 @@ test('two purifiers keep independent counters for notifications, commands and re
     }
     assert.equal(bedroom.coapStatusCounter, 18);
     assert.equal(kitchen.coapStatusCounter, 3);
-    assert.equal(f.logs.filter(line => line.includes('Invalid message id')).length, 0);
     const syncRequests = [];
     f.coap.request = async (url, method, payload) => {
         if (url.endsWith('/sync')) syncRequests.push([url, payload.toString()]);
@@ -521,4 +587,47 @@ test('a rejected Homey swing update is handled while observation continues', asy
     f.handleStatus.call(f.device, {}, f.device.getSettings());
     await f.flush();
     assert.equal(f.calls.errors.length, 1);
+});
+
+test('an empty successful control reply acknowledges the command without a repeat write', async () => {
+    const f = fixture();
+    let writes = 0;
+    f.coap.request = async url => {
+        if (url.endsWith('/sync')) return { payload: Buffer.from('00000001') };
+        writes++;
+        return { code: { major: 2, minor: 4 } };
+    };
+    const command = f.device.setStateCoap('aqil', 100, f.device.getSettings());
+    await f.flush();
+    await f.advance(2000);
+    assert.equal(await command, 100);
+    assert.equal(writes, 1);
+    assert.equal(f.timers.size, 0);
+});
+
+test('a command interrupts startup sync before sending its own sync', async () => {
+    const f = fixture();
+    let lateStatusSync;
+    let syncs = 0;
+    f.coap.request = async url => {
+        if (url.endsWith('/control')) return { payload: Buffer.from('ok') };
+        syncs++;
+        if (syncs === 1) return new Promise(resolve => { lateStatusSync = resolve; });
+        return { payload: Buffer.from('00000001') };
+    };
+    const observing = f.device.observerAirCoapDevice();
+    await f.flush();
+    const command = f.device.setStateCoap('aqil', 100, f.device.getSettings());
+    await observing;
+    assert.equal(f.calls.reset, 2);
+    lateStatusSync({ payload: Buffer.from('00000001') });
+    await f.flush();
+    assert.equal(f.calls.observe, 0);
+    await f.advance(2000);
+    await command;
+    await f.advance(1000);
+    assert.equal(f.calls.observe, 1);
+    assert.equal(f.calls.errors.length, 0);
+    f.device.stopAirCoapDevice();
+    await f.flush();
 });

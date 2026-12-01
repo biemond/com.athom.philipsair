@@ -4,16 +4,22 @@
 
     const coapclass = require("node-coap-client");
     const { installCoapPacketGuard } = require('./coapPacketGuard');
+    const { configureCoapClientQueue } = require('./coapClientQueue');
     installCoapPacketGuard(coapclass.CoapClient);
+    configureCoapClientQueue(coapclass.CoapClient);
     const origin = require('node-coap-client/build/lib/Origin');
     const crypto = require('crypto');
     const { isIP } = require('net');
     const { URL } = require('url');
-    let aesjs = require('aes-js');
-    let pkcs7 = require('pkcs7');
+    const { TextDecoder } = require('util');
 
-    let sharedKey = 'JiangPan';
-
+    const SHARED_KEY = 'JiangPan';
+    const MAX_COUNTER = 2000000000;
+    const COUNTER_LENGTH = 8;
+    const HASH_LENGTH = 64;
+    const AES_BLOCK_SIZE = 16;
+    const NON_HEX = /[^0-9a-f]/i;
+    const utf8 = new TextDecoder('utf-8', { fatal: true });
 
     philipsairCoap.validateCoapAddress = function validateCoapAddress(address) {
         let host = typeof address === 'string' ? address.trim() : '';
@@ -43,71 +49,89 @@
     }
 
     function decodeCounter(encodedCounter) {
-        let counterUpperCase = encodedCounter.toUpperCase();
-        let length = counterUpperCase.length;
-
-        let counter = 0;
-        for (let i = length; i > 0; i--) {
-            let charAt = counterUpperCase.charAt(i - 1);
-            counter = (counter) + Math.pow(16.0, length - i) * ((charAt < '0' || charAt > '9') ? charAt.charCodeAt(0) - '7'.charCodeAt(0) : charAt.charCodeAt(0) - '0'.charCodeAt(0));
+        if (encodedCounter.length !== COUNTER_LENGTH || NON_HEX.test(encodedCounter)) {
+            throw new Error('Invalid CoAP counter format');
         }
+        const counter = Number.parseInt(encodedCounter, 16);
+        if (counter > MAX_COUNTER) throw new Error('CoAP counter out of range');
         return counter;
     }
 
-    function encodeCounter(counter, length) {
-        let hex = counter.toString(16);
-        if (hex.length % 2 === 1) {
-            hex = '0' + hex;
+    function encodeCounter(counter) {
+        return counter.toString(16).toUpperCase().padStart(COUNTER_LENGTH, '0');
+    }
+
+    function nextCounter(counter) {
+        return counter === MAX_COUNTER ? 1 : counter + 1;
+    }
+
+    function decodeSyncCounter(response) {
+        if (response && response.code && response.code.major !== 2) {
+            throw new Error('CoAP sync rejected: ' + response.code.toString());
         }
-        return prependZero(hex.toUpperCase(), length);
-    }
-
-    function prependZero(value, length) {
-        let result = '';
-        for (let i = 0; i < length - value.length; i++) {
-            result = '0' + result;
+        if (!response || !Buffer.isBuffer(response.payload) || response.payload.length === 0) {
+            throw new Error('No response payload for CoAP sync');
         }
-        return (result + value).substring(0, length);
-    }
-    function toMD5(value) {
-        return crypto.createHash('md5').update(value).digest();
+        return decodeCounter(response.payload.toString('latin1'));
     }
 
-    function toSha256(value) {
-        return crypto.createHash('sha256').update(value).digest();
+    function keyAndIv(encodedCounter) {
+        // Philips uses the ASCII characters of the uppercase MD5 digest as key and IV.
+        const material = crypto.createHash('md5').update(SHARED_KEY + encodedCounter).digest('hex').toUpperCase();
+        const bytes = Buffer.from(material, 'ascii');
+        return [bytes.subarray(0, AES_BLOCK_SIZE), bytes.subarray(AES_BLOCK_SIZE)];
     }
 
-    function aes_decrypt2(data, key, iv) {
-        let aesCbc = new aesjs.ModeOfOperation.cbc(key, iv);
-        let decryptedBytes = aesCbc.decrypt(data);
-        return decryptedBytes;
+    function encodeControlPayload(message, counter) {
+        const encodedCounter = encodeCounter(counter);
+        const cipher = crypto.createCipheriv('aes-128-cbc', ...keyAndIv(encodedCounter));
+        const ciphertext = Buffer.concat([cipher.update(JSON.stringify(message), 'utf8'), cipher.final()]);
+        const body = encodedCounter + ciphertext.toString('hex').toUpperCase();
+        const checksum = crypto.createHash('sha256').update(body).digest('hex').toUpperCase();
+        return Buffer.from(body + checksum, 'ascii');
     }
 
-    function aes_encrypt2(data, key, iv) {
-        let aesCbc = new aesjs.ModeOfOperation.cbc(key, iv);
-        let encryptedBytes = aesCbc.encrypt(data);
-        return encryptedBytes;
-    }
+    function stripStatusPadding(plaintext) {
+        // Older status parsing tolerated trailing NUL bytes. Keep that compatibility.
+        let end = plaintext.length;
+        while (end > 0 && plaintext[end - 1] === 0) end--;
+        if (end < plaintext.length) return plaintext.subarray(0, end);
 
-    function clean(data) {
-        data = data.trimRight().replace(/\\n/g, "\\n")
-            .replace(/\\'/g, "\\'")
-            .replace(/\\"/g, '\\"')
-            .replace(/\\&/g, "\\&")
-            .replace(/\\r/g, "\\r")
-            .replace(/\\t/g, "\\t")
-            .replace(/\\b/g, "\\b")
-            .replace(/\\f/g, "\\f");
-        // remove non-printable and other non-valid JSON chars
-        // data = data.replace(/[\u0000-\u0019]+/g, "");
-        // return JSON.parse(data);
-        try {
-            data = data.replace(/[\u0000-\u0019]+/g, "");
-            return JSON.parse(data);
-        } catch {
-            console.log('error', `Cannot parse: ${data}`);
-            throw new Error('Cannot parse: ' + data);
+        const paddingSize = plaintext[end - 1];
+        if (paddingSize >= 1 && paddingSize <= AES_BLOCK_SIZE) {
+            const tail = plaintext.subarray(end - paddingSize);
+            if (tail.every(byte => byte === paddingSize)) return plaintext.subarray(0, end - paddingSize);
         }
+        return plaintext;
+    }
+
+    function decodeStatusPayload(payload) {
+        if (!Buffer.isBuffer(payload)) throw new Error('Missing CoAP status payload');
+        const ciphertextLength = payload.length - COUNTER_LENGTH - HASH_LENGTH;
+        if (ciphertextLength <= 0 || ciphertextLength % (AES_BLOCK_SIZE * 2) !== 0) {
+            throw new Error('Invalid CoAP ciphertext length');
+        }
+        const frame = payload.toString('latin1');
+        if (NON_HEX.test(frame)) throw new Error('Non-hex CoAP status payload');
+
+        const body = frame.slice(0, -HASH_LENGTH);
+        const encodedCounter = body.slice(0, COUNTER_LENGTH);
+        const counter = decodeCounter(encodedCounter);
+        if (counter === 0) throw new Error('CoAP status counter out of range');
+        const checksum = Buffer.from(frame.slice(-HASH_LENGTH), 'hex');
+        const expected = crypto.createHash('sha256').update(body, 'ascii').digest();
+        if (!checksum.equals(expected)) throw new Error('Invalid CoAP status checksum');
+
+        const ciphertext = Buffer.from(body.slice(COUNTER_LENGTH), 'hex');
+        const decipher = crypto.createDecipheriv('aes-128-cbc', ...keyAndIv(encodedCounter));
+        decipher.setAutoPadding(false);
+        const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+        const { state } = JSON.parse(utf8.decode(stripStatusPadding(plaintext))) || {};
+        const reported = state && state.reported;
+        if (!reported || typeof reported !== 'object' || Array.isArray(reported)) {
+            throw new Error('Missing reported state in CoAP status');
+        }
+        return { counter, reported };
     }
 
     // active functions()  -------------------------------------  active functions()  --------------------------------------------
@@ -131,7 +155,7 @@
     }
 
     // Bound command traffic here; disable the library's separate retransmission loop.
-    async function requestCommandWithRetries(coap, target, url, payload, device) {
+    async function requestCommandWithRetries(coap, target, url, payload, device, allowEmptySuccess = false) {
         const maxAttempts = 3;
         const timeoutMs = 10000;
         for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -153,7 +177,8 @@
                     error.retryable = false;
                     throw error;
                 }
-                if (!response || !response.payload || !response.payload.length) {
+                const acceptedWithoutPayload = allowEmptySuccess && response && response.code && response.code.major === 2;
+                if (!acceptedWithoutPayload && (!response || !response.payload || !response.payload.length)) {
                     throw new Error('No response payload for command request: ' + url);
                 }
                 return response;
@@ -189,6 +214,7 @@
         device.setClient(coap);
         let jsonStatus = null;
         let finished = false;
+        let setupPending = false;
         let delayId;
         let resumeDelay;
         const finish = (error, reset = false) => {
@@ -212,7 +238,7 @@
         const timeoutId = newTimeout(() => {
             finish(jsonStatus === null ? new Error('No response received') : null);
         }, 600000);
-        timeoutId.interrupt = () => finish(null);
+        timeoutId.interrupt = () => finish(null, setupPending);
         timeoutId.cancel = () => finish(null, true);
         device.setTimeoutId(timeoutId);
 
@@ -224,92 +250,45 @@
                 });
             }
             if (finished) return;
+            setupPending = true;
             coap.reset(target);
             const connectResult = await coap.tryToConnect(target);
             if (finished) return;
             if (connectResult !== true) throw new Error('CoAP connection failed: ' + connectResult);
             const response = await coap.request(targetString + '/sys/dev/sync', 'post',
-                Buffer.from(encodeCounter(statusCounter, 8)), { keepAlive: true });
+                Buffer.from(encodeCounter(statusCounter)), { keepAlive: true });
             if (finished) return;
-            if (!response || !response.payload || !response.payload.length) {
-                throw new Error('No response received for sync call: ' + targetString);
-            }
+            decodeSyncCounter(response);
 
             await device.setAvailable();
             if (finished) return;
+            let loggedInvalidStatus = false;
             await coap.observe(targetString + '/sys/dev/status', 'get', resp => {
                 if (finished) return;
+                let status;
                 try {
-                    if (resp.payload) {
-                        const response = resp.payload.toString('utf-8');
-                        const encodedCounter = response.substring(0, 8);
-                        let counter = decodeCounter(encodedCounter);
-                        console.log("counter " + counter);
-                        const hash = response.substring(response.length - 64);
-                        const encodedMessageAndCounter = response.substring(0, response.length - 64);
-
-                        // console.log(encodedMessageAndCounter);
-                        const hashedMessage = Buffer.from(toSha256(encodedMessageAndCounter)).toString('hex').toUpperCase();
-                        console.log("statusCounter " + statusCounter);
-                        if (counter < 1 || counter > 2000000000 ||
-                            (statusCounter !== 0 && ((counter < statusCounter && statusCounter < 2000000000 - 10) ||
-                                ((counter > statusCounter + 10 && counter < 2000000000) ||
-                                    (2000000000 - statusCounter < 10 && counter < statusCounter &&
-                                        (10 - (2000000000 - statusCounter)) + 1 < counter && counter < statusCounter))))) {
-                            console.log('Invalid message id');
-                            // throw new Error('Invalid message id');
-                        }
-                        if (hash !== hashedMessage) {
-                            console.log('Invalid message hash');
-                            throw new Error('Invalid message hash');
-                        }
-                        if (counter >= 2000000000) {
-                            counter = 1;
-                        }
-
-                        statusCounter = counter;
-                        device.coapStatusCounter = counter;
-
-                        let keyAndIv = toMD5(sharedKey + encodedCounter).toString('hex').toUpperCase();
-                        // console.log("keyAndIv " + keyAndIv);
-                        const secretKey = keyAndIv.substring(0, keyAndIv.length / 2);
-                        // console.log("secret " + secretKey);
-                        const iv = keyAndIv.substring(keyAndIv.length / 2, keyAndIv.length);
-                        // console.log("iv " + iv);
-
-                        const encodedMessage = response.substring(8, response.length - 64);
-                        if (encodedMessage.length % 16 !== 0) {
-                            console.log("Encoded message length is not a multiple of 16 bytes:", encodedMessage.length);
-                            throw new Error('Message corrupted 2: ' + encodedMessage.length);
-                        }
-
-                        let payload = new Buffer.from(encodedMessage, 'hex');
-                        console.log("Payload length:", payload.length);
-                        if (payload.length % 16 !== 0) {
-                            console.log("Payload length is not a multiple of 16 bytes:", payload.length);
-                            //throw new Error('Message corrupted 3: ' + payload.length);
-                        } else {
-                            let data = aes_decrypt2(payload, Buffer.from(secretKey, 'utf-8'), Buffer.from(iv, 'utf-8'));
-                            let dataText = aesjs.utils.utf8.fromBytes(data);
-
-                            try {
-                                jsonStatus = clean(dataText).state.reported;
-                                console.log(jsonStatus);
-                                device.handleDeviceStatus(jsonStatus, settings);
-                            } catch {
-                                // ignore, not valid json
-                            }
-                        }
-
+                    status = decodeStatusPayload(resp && resp.payload);
+                } catch {
+                    if (!loggedInvalidStatus) {
+                        device.log('Ignoring invalid encrypted CoAP status update');
+                        loggedInvalidStatus = true;
                     }
+                    return;
+                }
 
+                statusCounter = status.counter === MAX_COUNTER ? 1 : status.counter;
+                device.coapStatusCounter = statusCounter;
+                jsonStatus = status.reported;
+                try {
+                    device.handleDeviceStatus(jsonStatus, settings);
                 } catch (error) {
-                    finish(error);
+                    device.error('Could not apply CoAP status update', error);
                 }
             }, undefined, {
                 confirmable: false, // we expect no answer here in the typical coap way.
                 retransmit: false
             });
+            setupPending = false;
         } catch (error) {
             finish(error);
         }
@@ -320,13 +299,11 @@
         const coap = device.getClient() || coapclass.CoapClient;
         const observation = device.getTimeoutId();
         try {
-            coap.stopObserving(targetString + '/sys/dev/status');
+            // Pause the observer before sending another request to the same sync URL.
+            if (observation) observation.interrupt();
             const syncResponse = await requestCommandWithRetries(coap, target, targetString + '/sys/dev/sync',
-                Buffer.from(encodeCounter(device.coapStatusCounter || 0, 8)), device);
-            if (!syncResponse || !syncResponse.payload || !syncResponse.payload.length) {
-                throw new Error('No response received for sync call: ' + targetString);
-            }
-            let controlCounter = decodeCounter(syncResponse.payload.toString('utf-8'));
+                Buffer.from(encodeCounter(device.coapStatusCounter || 0)), device);
+            const controlCounter = nextCounter(decodeSyncCounter(syncResponse));
             await sleep(2000);
             if (device.coapStopped) throw new Error('Device has been deleted');
 
@@ -341,41 +318,14 @@
             };
 
             (message.state.desired)[key] = value;
-            const messageString = JSON.stringify(message);
-            console.log('messageString ' + messageString);
-
-            if (controlCounter == 2000000000) {
-                controlCounter = 1;
-            } else {
-                controlCounter = controlCounter + 1;
-            }
-
-            let encodedCounter = encodeCounter(controlCounter, 8);
-            let keyAndIv = toMD5(sharedKey + encodedCounter).toString('hex').toUpperCase();
-
-            const secretKey = keyAndIv.substring(0, keyAndIv.length / 2);
-            const iv = keyAndIv.substring(keyAndIv.length / 2, keyAndIv.length);
-
-            let dataBytes = pkcs7.pad(aesjs.utils.utf8.toBytes(messageString));
-            const encodedMessage = Buffer.from(aes_encrypt2(dataBytes, Buffer.from(secretKey, 'utf-8'), Buffer.from(iv, 'utf-8'))).toString('hex').toUpperCase();
-            // console.log('encodedMessage '+encodedMessage);
-            let result = encodedCounter + encodedMessage;
-
-            const hash = Buffer.from(toSha256(result)).toString('hex').toUpperCase();
-
-            result = encodedCounter + encodedMessage + hash;
+            const payload = encodeControlPayload(message, controlCounter);
             const response = await requestCommandWithRetries(coap, target, targetString + '/sys/dev/control',
-                Buffer.from(result), device);
-            if (!response || !response.payload || !response.payload.length) {
-                throw new Error('No response received for control call: ' + targetString);
-            }
-            return { status: response.payload.toString('utf-8') };
+                payload, device, true);
+            device.log('CoAP control acknowledged: ' + key);
+            return { status: response.payload ? response.payload.toString('utf-8') : '' };
         } catch (error) {
             resetClientSafely(coap, target);
             throw error;
-        } finally {
-            // Complete only the observation interrupted by this command, once.
-            if (observation) observation.interrupt();
         }
     }
 })();

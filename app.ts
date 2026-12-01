@@ -1,7 +1,7 @@
 import Homey from 'homey';
 
 const philipsair = require('./drivers/philipsair');
-const AirDevice = require('./drivers/air');
+import { AirDevice } from './drivers/air';
 
 // sleep time expects milliseconds
 function sleep(time: number) {
@@ -11,8 +11,35 @@ function sleep(time: number) {
 
 class MyApp extends Homey.App {
 
+  private getAirQualityDevice(capability: string): AirDevice | undefined {
+    // Legacy score cards have no device argument. Keep them usable without editing saved Flows.
+    for (const driverId of ['device', 'device2', 'deviceCoap', 'deviceCoap2']) {
+      const devices = this.homey.drivers.getDriver(driverId).getDevices();
+      const device = devices.find(device => device.hasCapability(capability));
+      if (device) return device as AirDevice;
+    }
+  }
+
+  private registerStatusFlowListeners() {
+    this.homey.flow.getDeviceTriggerCard('filter_replace_clean').registerRunListener(async (args, state) => {
+      return args.which === state.which;
+    });
+    this.homey.flow.getConditionCard('score_iaql').registerRunListener(async (args) => {
+      const device = args.device || this.getAirQualityDevice('measure_iaql');
+      return !!device && device.conditionScoreIaqlToString(device.getCapabilityValue('measure_iaql')) === args.argument_main;
+    });
+    this.homey.flow.getConditionCard('score_pm25').registerRunListener(async (args) => {
+      const device = args.device || this.getAirQualityDevice('measure_pm25');
+      return !!device && device.conditionScorePm25lToString(device.getCapabilityValue('measure_pm25')) === args.argument_main;
+    });
+    this.homey.flow.getConditionCard('on_off').registerRunListener(async (args) => {
+      return Number(args.device.getCapabilityValue('onoff')) === Number(args.argument_main);
+    });
+  }
+
   async onInit() {
     this.log('philipsair is running...');
+    this.registerStatusFlowListeners();
     const coapDevices = ['deviceCoap', 'deviceCoap2']
     const coapHeaterDevices = ['deviceHeaterCoap']
     const newCoapDevices = ['AC4236/10', 'AC2958/10', 'AC2939/10', 'AC3858/10', 'AC3033/10', 'AC3033/14', 'AC3036/10', 'AC3039/10','AC3039/14', 'AC3059/10', 'AC4236/14']

@@ -23,22 +23,6 @@ class deviceCoap2 extends AirDevice {
       await this.addCapability('error');
     }
 
-    let flowTriggerFilterReplaceClean = this.homey.flow.getDeviceTriggerCard('filter_replace_clean');
-    flowTriggerFilterReplaceClean.registerRunListener(async (args, state) => {
-      // If true, this flow should run
-      let conditionMet = args.which === state.which;
-      return Promise.resolve(conditionMet);
-    });
-
-    this.homey.flow.getConditionCard('score_iaql').registerRunListener(async (args, state) => {
-      let result = (this.conditionScoreIaqlToString(this.getCapabilityValue('measure_iaql')) == args.argument_main)
-      return Promise.resolve(result);
-    });
-    this.homey.flow.getConditionCard('score_pm25').registerRunListener(async (args, state) => {
-      let result = (this.conditionScorePm25lToString(this.getCapabilityValue('measure_pm25')) == args.argument_main)
-      return Promise.resolve(result);
-    });
-    
     this.registerCapabilityListener('light_intensity', async (value) => {
       let model = this.getCapabilityValue('product')      
       const newCoapDevices2 = ['AC3737/10','AMF765/10','AC3421/13','AC4236/14','AC3420/10']
@@ -67,7 +51,7 @@ class deviceCoap2 extends AirDevice {
           await this.setStateCoap("D03105", values2, this.getSettings());
         }
       } else {        
-        await this.setStateCoap("aqil", value, this.getSettings());
+        await this.setStateCoap("aqil", Number(value), this.getSettings());
       }
       return value;
     });

@@ -45,22 +45,6 @@ class device extends AirDevice {
       }
     })
 
-    let flowTriggerFilterReplaceClean = this.homey.flow.getDeviceTriggerCard('filter_replace_clean');
-    flowTriggerFilterReplaceClean.registerRunListener(async (args, state) => {
-      // If true, this flow should run
-      let conditionMet = args.which === state.which;
-      return Promise.resolve(conditionMet);
-    });
-
-    this.homey.flow.getConditionCard('score_iaql').registerRunListener(async (args, state) => {
-      let result = (this.conditionScoreIaqlToString(this.getCapabilityValue('measure_iaql')) == args.argument_main)
-      return Promise.resolve(result);
-    });
-    this.homey.flow.getConditionCard('score_pm25').registerRunListener(async (args, state) => {
-      let result = (this.conditionScorePm25lToString(this.getCapabilityValue('measure_pm25')) == args.argument_main)
-      return Promise.resolve(result);
-    });
-
     this.registerCapabilityListener('light_intensity', async (value) => {
       let values = { "aqil": value };
       this.setState(JSON.stringify(values), this.getSettings());
