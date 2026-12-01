@@ -58,7 +58,7 @@ export class AirDevice extends Homey.Device {
             this.handleDeviceStatus(data);
             this.log("-setValueAirData-end-");
             return value
-        })
+        }).catch(error => this.error('HTTP command failed', error));
     }
 
     async setStateCoap(key, value, settings) {
@@ -924,7 +924,7 @@ export class AirDevice extends Homey.Device {
                 }
             }
             this.handleDeviceStatus(data.status, settings);
-        })
+        }).catch(error => this.error('HTTP polling failed', error));
     }
 }
 

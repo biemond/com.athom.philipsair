@@ -58,17 +58,7 @@
     }
 
     philipsair.getCurrentStatusData = function getCurrentStatusData(settings) {
-        console.log("settings " + JSON.stringify(settings));
-
-        return new Promise((resolve, reject) => {
-            getCurrentData(settings, (error, jsonobj) => {
-                if (jsonobj) {
-                    resolve(jsonobj);
-                } else {
-                    reject(error);
-                }
-            });
-        });
+        return getCurrentData(settings);
     }
 
     philipsair.setValueAirData = function setValueAirData(value, settings) {
@@ -159,107 +149,93 @@
         req.end()
     }
 
-    function sendRequest(url, hostname, sharedSecretText, callback) {
-        console.log(url);
-        const options = {
-            protocol: 'http:',
-            method: 'GET',
-            headers: {
-            }
+    function decodeResponse(body, sharedSecretText) {
+        const encoded = body.trim().replace(/\s/g, '');
+        if (!encoded || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded) || encoded.length % 4 === 1) {
+            throw new Error('response is not valid base64 ciphertext');
         }
-        options.hostname = hostname;
-        options.path = url;
-
-        const reqX = https.request(options, resX => {
-            // console.log('-------------------')
-            let body = "";
-            resX.on("data", data => {
-                body += data;
-            });
-            resX.on("end", () => {
-                console.log(body.toString('ascii'));
-                let payload = new Buffer.from(body.toString('ascii'), 'base64');
-                let data = aes_decrypt2(payload, Buffer.from(sharedSecretText, 'hex'));
-                let dataText = aesjs.utils.utf8.fromBytes(data.slice(2));
-                let json = "";
-                try {
-                    json = clean(dataText);
-                }
-                catch (error) {
-                    console.error(error);
-                    json = "Error status"
-                }
-                // console.log(json); 
-                // console.log('-------------------')
-                return callback(null, json);
-            });
-        })
-
-        reqX.setTimeout(6000);
-        reqX.on('error', error => {
-            console.log('error ' + error.code + ' ' + error);
-            if ( error.code == "ECONNRESET") {
-                sendRequest(url, hostname, sharedSecretText, callback);
-            }
-        })
-        reqX.end();
+        const payload = Buffer.from(encoded, 'base64');
+        if (payload.toString('base64').replace(/=+$/, '') !== encoded.replace(/=+$/, '')) {
+            throw new Error('response is not valid base64 ciphertext');
+        }
+        if (payload.length === 0 || payload.length % 16 !== 0) {
+            throw new Error('invalid ciphertext length: ' + payload.length + ' bytes (expected a multiple of 16)');
+        }
+        if (typeof sharedSecretText !== 'string' || !/^[a-fA-F0-9]{32}$/.test(sharedSecretText)) {
+            throw new Error('missing or invalid shared secret; pair the device again');
+        }
+        const data = aes_decrypt2(payload, Buffer.from(sharedSecretText, 'hex'));
+        return clean(aesjs.utils.utf8.fromBytes(data.slice(2)));
     }
 
-    async function getCurrentData(settings, callback) {
-        console.log("getCurrentData " + settings.ipkey + " secret " + settings.secretkey);
-
-        let jsonStatus = null;
-        let jsonFilter = null;
-        let jsonFirmware = null;
-        let jsonError = null;
-
-        await new Promise((resolve, reject) => {
-            sendRequest('/di/v1/products/1/air', settings.ipkey, settings.secretkey, (error, jsonobj) => {
-                if (jsonobj) {
-                    resolve(jsonobj);
-                    jsonStatus = jsonobj;
-                } else {
-                    reject(error);
-                    jsonError = "Error status"
-                }
-            });
-        });
-
-        await new Promise((resolve, reject) => {
-            sendRequest('/di/v1/products/0/firmware', settings.ipkey, settings.secretkey, (error, jsonobj) => {
-                if (jsonobj) {
-                    resolve(jsonobj);
-                    jsonFirmware = jsonobj;
-                } else {
-                    reject(error);
-                    jsonError = "Error firmware"
-                }
-            });
-        });
-
-        await new Promise((resolve, reject) => {
-            sendRequest('/di/v1/products/1/fltsts', settings.ipkey, settings.secretkey, (error, jsonobj) => {
-                if (jsonobj) {
-                    resolve(jsonobj);
-                    jsonFilter = jsonobj;
-                } else {
-                    reject(error);
-                    jsonError = "Error filter"
-                }
-            });
-        });
-
-        var response = {
-            status: jsonStatus,
-            firmware: jsonFirmware,
-            filter: jsonFilter,
-            error: jsonError
+    function requestEncryptedResponse(options, sharedSecretText, callback, requestBody) {
+        let settled = false;
+        let req;
+        const context = options.method + ' ' + options.hostname + options.path;
+        const finish = (error, json) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timeout);
+            callback(error, json);
         };
-        return callback(null, response);
+        const timeout = setTimeout(() => {
+            finish(new Error(context + ': HTTP request timed out'));
+            if (req) req.destroy();
+        }, 6000);
+        try {
+            req = https.request(options, res => {
+                const chunks = [];
+                res.on('data', chunk => {
+                    if (!settled) chunks.push(Buffer.from(chunk));
+                });
+                res.on('error', error => finish(new Error(context + ': ' + error.message)));
+                res.on('aborted', () => finish(new Error(context + ': HTTP response aborted')));
+                res.on('end', () => {
+                    if (settled) return;
+                    let json;
+                    try {
+                        if (res.statusCode !== 200) throw new Error('HTTP status ' + res.statusCode);
+                        if (res.complete === false) throw new Error('incomplete HTTP response');
+                        json = decodeResponse(Buffer.concat(chunks).toString('utf8'), sharedSecretText);
+                    } catch (error) {
+                        finish(new Error(context + ': ' + error.message));
+                        return;
+                    }
+                    finish(null, json);
+                });
+            });
+            req.on('error', error => finish(new Error(context + ': ' + error.message)));
+            req.end(requestBody);
+        } catch (error) {
+            finish(new Error(context + ': ' + error.message));
+            if (req) req.destroy();
+        }
+    }
+
+    function sendRequest(url, hostname, sharedSecretText, callback) {
+        requestEncryptedResponse({
+            protocol: 'http:',
+            method: 'GET',
+            hostname,
+            path: url
+        }, sharedSecretText, callback);
+    }
+
+    async function getCurrentData(settings) {
+        const read = url => new Promise((resolve, reject) => {
+            sendRequest(url, settings.ipkey, settings.secretkey, (error, json) => {
+                if (error) reject(error);
+                else resolve(json);
+            });
+        });
+        const status = await read('/di/v1/products/1/air');
+        const firmware = await read('/di/v1/products/0/firmware');
+        const filter = await read('/di/v1/products/1/fltsts');
+        return { status, firmware, filter, error: null };
     }
 
     function setValueData(value, settings, callback) {
-        console.log("setValueData " + settings.ipkey + " secret " + settings.secretkey);
+        console.log("setValueData " + settings.ipkey);
 
         let jsonValues = 'AA' + value;
         console.log(jsonValues);
@@ -279,32 +255,6 @@
         optionsPut2.hostname = settings.ipkey;
         optionsPut2.path = '/di/v1/products/1/air';
 
-        const req10 = https.request(optionsPut2, res10 => {
-            // console.log("put Values");    
-            // console.log('-------------------')
-            // console.log(`statusCode: ${res10.statusCode}`)
-            let body = "";
-            res10.on("data", data => {
-                body += data;
-            });
-            res10.on("end", () => {
-                if (res10.statusCode == 200) {
-                    console.log(body.toString('ascii'));
-                    let payload = new Buffer.from(body.toString('ascii'), 'base64');
-                    let data = aes_decrypt2(payload, Buffer.from(settings.secretkey, 'hex'));
-                    let dataText = aesjs.utils.utf8.fromBytes(data.slice(2));
-                    let json = clean(dataText);
-                    console.log(json);
-                    // console.log('-------------------')
-                    return callback(null, json);
-                }
-            })
-        })
-
-        req10.on('error', error => {
-            console.error(error)
-        })
-        req10.write(dataBytesEncrypted)
-        req10.end()
+        requestEncryptedResponse(optionsPut2, settings.secretkey, callback, dataBytesEncrypted);
     }
 })();
